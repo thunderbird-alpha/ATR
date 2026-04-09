@@ -1,0 +1,29 @@
+# Build output
+bin/
+obj/
+
+# Visual Studio
+.vs/
+
+# User settings
+*.user
+*.suo
+
+# Sensitive config (contains passwords)
+appsettings.json
+
+# Database files
+*.db
+
+# WebView2 cache
+*.WebView2/
+
+# Claude Code
+.claude/
+
+# Test results output
+TestResults/
+
+# OS files
+Thumbs.db
+Desktop.ini
