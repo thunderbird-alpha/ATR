@@ -85,11 +85,13 @@ namespace AutoTestRunner
         private System.Windows.Forms.Button _btnBrowseResults;
         private System.Windows.Forms.Button _btnBulkChangeDate;
         private System.Windows.Forms.Button _btnSelectSheets;
+        private System.Windows.Forms.Button _btnImport;
         // ユーザーが複数選択したシート (空のとき = cmbSheet に従う)
         private List<string> _selectedSheets = new List<string>();
         // シート名 → 公金日 の上書き(セッション内)
         private Dictionary<string, string> _paymentDateOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
         private bool _loggedIn = false;
+        private bool _operationRunning = false;
         private System.Windows.Forms.ComboBox _cmbUserAccount;
         private System.Windows.Forms.Button _btnManageAccounts;
 
@@ -215,6 +217,24 @@ namespace AutoTestRunner
                 };
             }
             catch { }
+            // 「取り込み」ボタン (Excelテストデータ→DB取り込み)
+            try
+            {
+                _btnImport = new System.Windows.Forms.Button();
+                _btnImport.Text = "取り込み";
+                _btnImport.Width = 80;
+                _btnImport.Height = btnBrowseExcel.Height;
+                _btnImport.Top = btnBrowseExcel.Top;
+                _btnImport.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                _btnImport.Parent = btnBrowseExcel.Parent;
+                // btnBrowseExcel と txtExcelPath の幅を調整して取り込みボタン分のスペースを確保
+                txtExcelPath.Width = txtExcelPath.Width - (_btnImport.Width + 4);
+                btnBrowseExcel.Left = txtExcelPath.Right + 4;
+                _btnImport.Left = btnBrowseExcel.Right + 4;
+                _btnImport.Click += (s, ev) => DoImportTestData();
+            }
+            catch { }
+
             // SOCKSプロキシ: コンピュータ名が "tsr-new" の場合のみ有効
             bool useSocks = string.Equals(
                 Environment.MachineName, "tsr-new",
@@ -234,6 +254,12 @@ namespace AutoTestRunner
 
             // テストデータ読み込み
             LoadTestSheets();
+
+            // DB を早期初期化し、キャッシュ済み団体一覧を復元（ログイン前でも結果照会可能にする）
+            InitializeDatabaseEarly();
+
+            // 自動ログイン
+            AutoLoginAsync();
         }
 
         private void LoadConfig()
@@ -435,9 +461,9 @@ namespace AutoTestRunner
         /// </summary>
         private void ShowSelectSheetsDialog()
         {
-            if (_sheetNames == null || _sheetNames.Count == 0 || _excelReader == null)
+            if (_sheetNames == null || _sheetNames.Count == 0)
             {
-                MessageBox.Show(this, "Excel が読み込まれていません。", "シート選択",
+                MessageBox.Show(this, "テストデータが読み込まれていません。", "シート選択",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -476,26 +502,26 @@ namespace AutoTestRunner
                 colPay.ReadOnly = true; colPay.FillWeight = 35;
                 grid.Columns.Add(colPay);
 
-                // データ投入 (公金日はシート先頭の非空ケースから取得、オーバーライドがあれば優先)
+                // データ投入 (公金日はDBから取得: オーバーライド優先 → imported_test_cases)
+                string currentOrg = "";
+                if (cmbOrganization != null && cmbOrganization.SelectedIndex >= 0
+                    && cmbOrganization.SelectedItem != null)
+                    currentOrg = cmbOrganization.SelectedItem.ToString();
+
                 foreach (var sn in _sheetNames)
                 {
                     string pay = "";
                     try
                     {
-                        if (_paymentDateOverrides != null && _paymentDateOverrides.ContainsKey(sn))
+                        if (_testDb != null && !string.IsNullOrEmpty(currentOrg))
+                        {
+                            pay = _testDb.GetPaymentDateForSheet(currentOrg, sn);
+                        }
+                        // DBにない場合はメモリ内オーバーライドをフォールバック
+                        if (string.IsNullOrEmpty(pay) && _paymentDateOverrides != null
+                            && _paymentDateOverrides.ContainsKey(sn))
                         {
                             pay = _paymentDateOverrides[sn];
-                        }
-                        else
-                        {
-                            var sd = _excelReader.ReadSheet(sn);
-                            if (sd != null && sd.Cases != null)
-                            {
-                                foreach (var c in sd.Cases)
-                                {
-                                    if (!string.IsNullOrWhiteSpace(c.PaymentDate)) { pay = c.PaymentDate; break; }
-                                }
-                            }
                         }
                     }
                     catch { }
@@ -647,6 +673,359 @@ namespace AutoTestRunner
             }
         }
 
+        /// <summary>
+        /// 起動時にDBを早期初期化し、キャッシュ済みの団体一覧をプルダウンに復元する。
+        /// これによりログイン前でも結果照会が可能になる。
+        /// </summary>
+        private void InitializeDatabaseEarly()
+        {
+            if (_testDb != null) return;
+            try
+            {
+                string dbDir = Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "TestResults");
+                if (!Directory.Exists(dbDir))
+                {
+                    Directory.CreateDirectory(dbDir);
+                }
+                string dbPath = Path.Combine(dbDir, "test_results.db");
+                _testDb = new TestResultDatabase(dbPath);
+                AppendLog(LogLevel.Info, string.Format("テスト結果DB: {0}", dbPath));
+
+                // 結果照会ボタンを有効化
+                if (_btnBrowseResults != null) _btnBrowseResults.Enabled = true;
+
+                // キャッシュ済みの団体一覧を復元
+                var cachedOrgs = _testDb.GetCachedOrganizations();
+                if (cachedOrgs != null && cachedOrgs.Count > 0)
+                {
+                    cmbOrganization.Items.Clear();
+                    foreach (var name in cachedOrgs)
+                    {
+                        cmbOrganization.Items.Add(name);
+                    }
+
+                    // 前回選択した団体を復元
+                    int selectedIdx = 0;
+                    if (!string.IsNullOrEmpty(_config.TargetOrganization))
+                    {
+                        int exact = cachedOrgs.FindIndex(n => n == _config.TargetOrganization);
+                        if (exact >= 0)
+                        {
+                            selectedIdx = exact;
+                        }
+                        else
+                        {
+                            int partial = cachedOrgs.FindIndex(n => n.Contains(_config.TargetOrganization));
+                            if (partial >= 0) selectedIdx = partial;
+                        }
+                    }
+                    cmbOrganization.SelectedIndex = selectedIdx;
+                    cmbOrganization.Enabled = true;
+                    cmbOrganization.SelectedIndexChanged -= CmbOrganization_SelectedIndexChanged;
+                    cmbOrganization.SelectedIndexChanged += CmbOrganization_SelectedIndexChanged;
+
+                    AppendLog(LogLevel.Info,
+                        string.Format("キャッシュ済み団体一覧 {0}件 を復元しました", cachedOrgs.Count));
+                }
+
+                // DB 準備完了後、シート選択を復元
+                try { LoadSelectedSheetsFromDb(); } catch { }
+
+                // 公金日オーバーライドをDBから復元
+                try
+                {
+                    string restoreOrg = "";
+                    if (cmbOrganization != null && cmbOrganization.SelectedIndex >= 0
+                        && cmbOrganization.SelectedItem != null)
+                        restoreOrg = cmbOrganization.SelectedItem.ToString();
+                    if (!string.IsNullOrEmpty(restoreOrg))
+                    {
+                        var overrides = _testDb.LoadPaymentDateOverrides(restoreOrg);
+                        if (overrides != null && overrides.Count > 0)
+                        {
+                            foreach (var kv in overrides) _paymentDateOverrides[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                catch { }
+            }
+            catch (Exception ex)
+            {
+                AppendLog(LogLevel.Warn, string.Format("DB早期初期化エラー: {0}", ex.Message));
+            }
+        }
+
+        // ================================================
+        // 自動ログイン
+        // ================================================
+
+        /// <summary>
+        /// 起動時に自動ログインを実行する。
+        /// 失敗してもアプリは使用可能（ログに警告を出すのみ）。
+        /// </summary>
+        private async void AutoLoginAsync()
+        {
+            try
+            {
+                SetButtonsEnabled(false, false);
+                AppendLog(LogLevel.Info, "自動ログイン開始...");
+
+                EnsureEngine();
+
+                bool loginOk = await _engine.LoginAndNavigateAsync();
+                if (!loginOk)
+                {
+                    AppendLog(LogLevel.Warn, "自動ログインに失敗しました。手動でログインしてください。");
+                    SetButtonsEnabled(true, false);
+                    return;
+                }
+
+                // 団体一覧取得
+                await Task.Delay(_config.DefaultWaitMs);
+                _orgList = await _browser.GetOrganizationListAsync();
+
+                if (_orgList.Count > 0)
+                {
+                    var uniqueNames = new List<string>();
+                    foreach (var org in _orgList)
+                    {
+                        bool found = false;
+                        foreach (var n in uniqueNames)
+                        {
+                            if (n == org.name) { found = true; break; }
+                        }
+                        if (!found) uniqueNames.Add(org.name);
+                    }
+
+                    cmbOrganization.Items.Clear();
+                    foreach (var name in uniqueNames) cmbOrganization.Items.Add(name);
+
+                    int selectedIdx = 0;
+                    if (!string.IsNullOrEmpty(_config.TargetOrganization))
+                    {
+                        int exact = uniqueNames.FindIndex(n => n == _config.TargetOrganization);
+                        if (exact >= 0) selectedIdx = exact;
+                        else
+                        {
+                            int partial = uniqueNames.FindIndex(n => n.Contains(_config.TargetOrganization));
+                            if (partial >= 0) selectedIdx = partial;
+                        }
+                    }
+                    cmbOrganization.SelectedIndex = selectedIdx;
+                    cmbOrganization.Enabled = true;
+                    cmbOrganization.SelectedIndexChanged -= CmbOrganization_SelectedIndexChanged;
+                    cmbOrganization.SelectedIndexChanged += CmbOrganization_SelectedIndexChanged;
+
+                    // DBキャッシュに保存
+                    try
+                    {
+                        if (_testDb != null) _testDb.SaveCachedOrganizations(uniqueNames);
+                    }
+                    catch { }
+
+                    AppendLog(LogLevel.Success,
+                        string.Format("自動ログイン成功。団体一覧 {0}件 を取得しました。", uniqueNames.Count));
+                }
+                else
+                {
+                    AppendLog(LogLevel.Warn, "自動ログイン後、団体一覧を取得できませんでした。");
+                }
+
+                _loggedIn = true;
+                SetButtonsEnabled(true, false);
+
+                // DB取り込み済みデータがあればシートリストを更新
+                string currentOrg = "";
+                if (cmbOrganization.SelectedIndex >= 0 && cmbOrganization.SelectedItem != null)
+                    currentOrg = cmbOrganization.SelectedItem.ToString();
+                if (_testDb != null && !string.IsNullOrEmpty(currentOrg)
+                    && _testDb.HasImportedData(currentOrg))
+                {
+                    RefreshSheetListFromDb(currentOrg);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog(LogLevel.Warn, string.Format("自動ログインエラー: {0}", ex.Message));
+                SetButtonsEnabled(true, false);
+            }
+        }
+
+        // ================================================
+        // テストデータ取り込み (Excel → DB)
+        // ================================================
+
+        /// <summary>
+        /// ExcelテストデータをDBに取り込む。
+        /// Pass済みのケースはスキップし、Fail/未実施/新規のみ取り込む。
+        /// </summary>
+        private void DoImportTestData()
+        {
+            // 団体が選択されていなければエラー
+            string orgName = "";
+            if (cmbOrganization != null && cmbOrganization.SelectedIndex >= 0
+                && cmbOrganization.SelectedItem != null)
+            {
+                orgName = cmbOrganization.SelectedItem.ToString();
+            }
+            if (string.IsNullOrEmpty(orgName))
+            {
+                MessageBox.Show("団体が選択されていません。", "取り込み",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (_excelReader == null)
+            {
+                MessageBox.Show("テストデータファイルが読み込まれていません。", "取り込み",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (_testDb == null)
+            {
+                MessageBox.Show("データベースが初期化されていません。", "取り込み",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                // Pass 済みケースの判定用マップ
+                var passMap = _testDb.GetLatestPassMap(orgName);
+
+                int imported = 0;
+                int skipped = 0;
+                var sheetNames = _excelReader.GetTestSheetNames();
+
+                foreach (var sheetName in sheetNames)
+                {
+                    TestSheetData sheetData = _excelReader.ReadSheet(sheetName);
+
+                    // シートメタデータを保存
+                    _testDb.SaveImportedSheet(orgName, sheetName,
+                        sheetData.FormId ?? "",
+                        sheetData.CheckType.ToString());
+
+                    // テストケースを保存
+                    foreach (var tc in sheetData.Cases)
+                    {
+                        if (string.IsNullOrEmpty(tc.TestCaseNo)) continue;
+
+                        // Pass 済みならスキップ
+                        bool prevPass;
+                        if (passMap.TryGetValue(tc.TestCaseNo, out prevPass) && prevPass)
+                        {
+                            skipped++;
+                            continue;
+                        }
+
+                        // InputValues を JSON にシリアライズ
+                        string inputJson = "";
+                        if (tc.InputValues != null && tc.InputValues.Count > 0)
+                        {
+                            inputJson = JsonConvert.SerializeObject(tc.InputValues);
+                        }
+
+                        _testDb.SaveImportedTestCase(
+                            orgName, tc.TestCaseNo, sheetName,
+                            tc.FormName, tc.PaymentDate, tc.BatchSeqNo,
+                            tc.Category, tc.NormalOrAbnormal,
+                            tc.TargetNo, tc.TargetItem, tc.CheckContent,
+                            inputJson, tc.ExpectedResult);
+                        imported++;
+                    }
+                }
+
+                AppendLog(LogLevel.Success,
+                    string.Format("取り込み完了: {0}件取り込み, {1}件スキップ(Pass済み)", imported, skipped));
+
+                // シートプルダウンをDB内容で再構築
+                RefreshSheetListFromDb(orgName);
+            }
+            catch (Exception ex)
+            {
+                AppendLog(LogLevel.Error, string.Format("取り込みエラー: {0}", ex.Message));
+                MessageBox.Show(string.Format("取り込み中にエラーが発生しました: {0}", ex.Message),
+                    "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// DBの取り込みデータからシートプルダウンを再構築する
+        /// </summary>
+        private void RefreshSheetListFromDb(string orgName)
+        {
+            if (_testDb == null) return;
+            var dbSheets = _testDb.GetImportedSheetNames(orgName);
+            if (dbSheets == null || dbSheets.Count == 0) return;
+
+            _sheetNames = dbSheets;
+            cmbSheet.Items.Clear();
+            cmbSheet.Items.Add("(すべてのシート)");
+            foreach (var name in dbSheets)
+            {
+                cmbSheet.Items.Add(name);
+            }
+            if (cmbSheet.Items.Count > 0) cmbSheet.SelectedIndex = 0;
+            try { LoadSelectedSheetsFromDb(); } catch { }
+        }
+
+        /// <summary>
+        /// DBの取り込みデータからTestSheetDataを構築する
+        /// </summary>
+        private TestSheetData LoadTestSheetFromDb(string orgName, string sheetName)
+        {
+            if (_testDb == null) return null;
+
+            var sheetInfo = _testDb.GetImportedSheet(orgName, sheetName);
+            var cases = _testDb.GetImportedTestCases(orgName, sheetName);
+            if (cases == null || cases.Count == 0) return null;
+
+            var sheetData = new TestSheetData();
+            sheetData.SheetName = sheetName;
+            sheetData.FormId = sheetInfo != null ? sheetInfo.FormId : "";
+            if (sheetInfo != null && !string.IsNullOrEmpty(sheetInfo.CheckType))
+            {
+                try { sheetData.CheckType = (CheckCategory)Enum.Parse(typeof(CheckCategory), sheetInfo.CheckType); }
+                catch { sheetData.CheckType = CheckCategory.ToppanValidation; }
+            }
+            sheetData.Fields = new List<FieldDefinition>();
+            sheetData.Cases = new List<TestCase>();
+
+            foreach (var rec in cases)
+            {
+                var tc = new TestCase();
+                tc.TestCaseNo = rec.TestCaseNo;
+                tc.FormName = rec.FormName;
+                tc.PaymentDate = rec.PaymentDate;
+                tc.BatchSeqNo = rec.BatchSeqNo;
+                tc.Category = rec.Category;
+                tc.NormalOrAbnormal = rec.NormalOrAbnormal;
+                tc.TargetNo = rec.TargetNo;
+                tc.TargetItem = rec.TargetItem;
+                tc.CheckContent = rec.CheckContent;
+                tc.ExpectedResult = rec.ExpectedResult;
+
+                // InputValues を JSON からデシリアライズ
+                tc.InputValues = new Dictionary<string, string>();
+                if (!string.IsNullOrEmpty(rec.InputValuesJson))
+                {
+                    try
+                    {
+                        tc.InputValues = JsonConvert.DeserializeObject<Dictionary<string, string>>(rec.InputValuesJson)
+                            ?? new Dictionary<string, string>();
+                    }
+                    catch { }
+                }
+
+                sheetData.Cases.Add(tc);
+            }
+
+            return sheetData;
+        }
+
         // ================================================
         // イベントハンドラ
         // ================================================
@@ -691,6 +1070,11 @@ namespace AutoTestRunner
         /// </summary>
         private async void btnSvConfirm_Click(object sender, EventArgs e)
         {
+            if (_operationRunning)
+            {
+                AppendLog(LogLevel.Warn, "前の処理がまだ完了していません。完了をお待ちください。");
+                return;
+            }
             if (_browser == null)
             {
                 MessageBox.Show("先にログインしてください。",
@@ -698,6 +1082,7 @@ namespace AutoTestRunner
                 return;
             }
 
+            _operationRunning = true;
             SaveConfigFromUI();
             SetButtonsEnabled(false, true);
             _svCts = new System.Threading.CancellationTokenSource();
@@ -806,12 +1191,12 @@ namespace AutoTestRunner
                     for (int navRetry = 0; navRetry < NAV_MAX_RETRY; navRetry++)
                     {
                         if (_svCts.Token.IsCancellationRequested) break;
-                        navOk = await NavigateToOrgAndDashboardAsync(orgName, paymentDate);
+                        navOk = await NavigateToOrgAndDashboardAsync(orgName, paymentDate, _svCts.Token);
                         if (navOk) break;
                         AppendLog(LogLevel.Warn,
                             string.Format("シート '{0}' 公金日 '{1}': ダッシュボード遷移失敗 ({2}/{3})。リトライします...",
                                 sheetName, paymentDate, navRetry + 1, NAV_MAX_RETRY));
-                        await Task.Delay(1500);
+                        await Task.Delay(1500, _svCts.Token);
                     }
                     if (!navOk)
                     {
@@ -831,7 +1216,7 @@ namespace AutoTestRunner
                         if (_svCts.Token.IsCancellationRequested) break;
                         svClicked = await _browser.ClickSvConfirmButtonAsync();
                         if (svClicked) break;
-                        await Task.Delay(1000);
+                        await Task.Delay(1000, _svCts.Token);
                     }
                     if (!svClicked)
                     {
@@ -840,13 +1225,13 @@ namespace AutoTestRunner
                         continue;
                     }
 
-                    bool onSvPage = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000);
+                    bool onSvPage = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000, _svCts.Token);
                     if (!onSvPage)
                     {
                         AppendLog(LogLevel.Error, "帳票判定SV確認画面への遷移に失敗しました");
                         continue;
                     }
-                    await _browser.WaitForSvFormListReadyAsync();
+                    await _browser.WaitForSvFormListReadyAsync(15000, _svCts.Token);
 
                     // Step 3: 帳票を全件処理
                     int confirmed = 0;
@@ -882,9 +1267,9 @@ namespace AutoTestRunner
                             for (int rn = 0; rn < 5; rn++)
                             {
                                 if (_svCts.Token.IsCancellationRequested) break;
-                                reNavErr = await NavigateToOrgAndDashboardAsync(orgName, paymentDate);
+                                reNavErr = await NavigateToOrgAndDashboardAsync(orgName, paymentDate, _svCts.Token);
                                 if (reNavErr) break;
-                                await Task.Delay(1500);
+                                await Task.Delay(1500, _svCts.Token);
                             }
                             if (!reNavErr)
                             {
@@ -897,20 +1282,20 @@ namespace AutoTestRunner
                                 if (_svCts.Token.IsCancellationRequested) break;
                                 reSvClickedErr = await _browser.ClickSvConfirmButtonAsync();
                                 if (reSvClickedErr) break;
-                                await Task.Delay(1000);
+                                await Task.Delay(1000, _svCts.Token);
                             }
                             if (!reSvClickedErr)
                             {
                                 AppendLog(LogLevel.Warn, "SV確認ボタンの再クリックに失敗しました。シートをスキップします。");
                                 break;
                             }
-                            bool reOnSvPageErr = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000);
+                            bool reOnSvPageErr = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000, _svCts.Token);
                             if (!reOnSvPageErr)
                             {
                                 AppendLog(LogLevel.Error, "SV確認画面への再遷移に失敗しました。シートをスキップします。");
                                 break;
                             }
-                            await _browser.WaitForSvFormListReadyAsync();
+                            await _browser.WaitForSvFormListReadyAsync(15000, _svCts.Token);
                             continue;
                         }
 
@@ -920,7 +1305,7 @@ namespace AutoTestRunner
                         {
                             AppendLog(LogLevel.Warn, "帳票の割り当てが解除されました。ダッシュボードからやり直します...");
                             await _browser.ClickDialogDashboardButtonAsync();
-                            bool backOnDash = await _browser.WaitForUrlContainsAsync("dashboard", 120000);
+                            bool backOnDash = await _browser.WaitForUrlContainsAsync("dashboard", 120000, _svCts.Token);
                             if (!backOnDash)
                             {
                                 AppendLog(LogLevel.Error, "ダッシュボードへの復帰に失敗しました。");
@@ -932,13 +1317,13 @@ namespace AutoTestRunner
                                 AppendLog(LogLevel.Warn, "SV確認ボタンの再クリックに失敗しました。");
                                 break;
                             }
-                            bool reOnSv = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000);
+                            bool reOnSv = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000, _svCts.Token);
                             if (!reOnSv)
                             {
                                 AppendLog(LogLevel.Error, "SV確認画面への再遷移に失敗しました。");
                                 break;
                             }
-                            await _browser.WaitForSvFormListReadyAsync();
+                            await _browser.WaitForSvFormListReadyAsync(15000, _svCts.Token);
                             continue;
                         }
 
@@ -953,16 +1338,16 @@ namespace AutoTestRunner
                         if (!_browser.IsOnSvConfirmPage())
                         {
                             AppendLog(LogLevel.Warn, "SV確認画面から離れました。10秒待機後、団体選択からやり直します...");
-                            await Task.Delay(10000);
+                            await Task.Delay(10000, _svCts.Token);
                             if (_svCts.Token.IsCancellationRequested) break;
                             bool reNav = false;
                             for (int rn = 0; rn < 5; rn++)
                             {
                                 if (_svCts.Token.IsCancellationRequested) break;
-                                reNav = await NavigateToOrgAndDashboardAsync(orgName, paymentDate);
+                                reNav = await NavigateToOrgAndDashboardAsync(orgName, paymentDate, _svCts.Token);
                                 if (reNav) break;
                                 AppendLog(LogLevel.Warn, string.Format("  再遷移失敗 ({0}/5)。リトライします...", rn + 1));
-                                await Task.Delay(1500);
+                                await Task.Delay(1500, _svCts.Token);
                             }
                             if (!reNav)
                             {
@@ -975,20 +1360,20 @@ namespace AutoTestRunner
                                 if (_svCts.Token.IsCancellationRequested) break;
                                 reSvClicked = await _browser.ClickSvConfirmButtonAsync();
                                 if (reSvClicked) break;
-                                await Task.Delay(1000);
+                                await Task.Delay(1000, _svCts.Token);
                             }
                             if (!reSvClicked)
                             {
                                 AppendLog(LogLevel.Warn, "SV確認ボタンの再クリックに失敗しました。シートをスキップします。");
                                 break;
                             }
-                            bool reOnSvPage = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000);
+                            bool reOnSvPage = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000, _svCts.Token);
                             if (!reOnSvPage)
                             {
                                 AppendLog(LogLevel.Error, "SV確認画面への再遷移に失敗しました。シートをスキップします。");
                                 break;
                             }
-                            await _browser.WaitForSvFormListReadyAsync();
+                            await _browser.WaitForSvFormListReadyAsync(15000, _svCts.Token);
                             continue;
                         }
 
@@ -1038,11 +1423,11 @@ namespace AutoTestRunner
                         }
 
                         // 次の帳票のリスト描画を待機 (固定待機不要)
-                        await _browser.WaitForSvFormListReadyAsync(5000);
+                        await _browser.WaitForSvFormListReadyAsync(5000, _svCts.Token);
                     }
 
                     // ダッシュボードに戻れていなければフォールバック
-                    bool onDash = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000);
+                    bool onDash = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000, _svCts.Token);
                     if (!onDash)
                     {
                         await _browser.ClickBackToDashboardAsync();
@@ -1061,12 +1446,17 @@ namespace AutoTestRunner
                     string.Format("--- 帳票判定SV確認 全完了 (確定:{0}件, スキップ:{1}件, 合計:{2}件) ---",
                         totalConfirmed, totalSkipped, totalProcessed));
             }
+            catch (OperationCanceledException)
+            {
+                AppendLog(LogLevel.Warn, "帳票判定SV確認が中断されました。");
+            }
             catch (Exception ex)
             {
                 AppendLog(LogLevel.Error, string.Format("帳票判定SV確認エラー: {0}", ex.Message));
             }
             finally
             {
+                _operationRunning = false;
                 SetButtonsEnabled(true, false);
             }
         }
@@ -1199,24 +1589,18 @@ namespace AutoTestRunner
 
                 var lblDate = new Label { Text = "公金日:", Left = 12, Top = 58, Width = 60 };
                 var txtDate = new TextBox { Left = 80, Top = 54, Width = 200 };
-                // 既存オーバーライドがあれば表示、無ければ該当シートの先頭ケースの公金日を表示
+                // 公金日をDBから取得（オーバーライド優先）
+                string bulkOrg = "";
+                if (cmbOrganization != null && cmbOrganization.SelectedIndex >= 0
+                    && cmbOrganization.SelectedItem != null)
+                    bulkOrg = cmbOrganization.SelectedItem.ToString();
+
                 try
                 {
                     string sheetNow = cmb.SelectedItem as string;
-                    if (!string.IsNullOrEmpty(sheetNow))
+                    if (!string.IsNullOrEmpty(sheetNow) && _testDb != null && !string.IsNullOrEmpty(bulkOrg))
                     {
-                        if (_paymentDateOverrides.ContainsKey(sheetNow)) txtDate.Text = _paymentDateOverrides[sheetNow];
-                        else if (_excelReader != null)
-                        {
-                            var sd = _excelReader.ReadSheet(sheetNow);
-                            if (sd != null && sd.Cases != null)
-                            {
-                                foreach (var c in sd.Cases)
-                                {
-                                    if (!string.IsNullOrWhiteSpace(c.PaymentDate)) { txtDate.Text = c.PaymentDate; break; }
-                                }
-                            }
-                        }
+                        txtDate.Text = _testDb.GetPaymentDateForSheet(bulkOrg, sheetNow);
                     }
                 }
                 catch { }
@@ -1226,18 +1610,13 @@ namespace AutoTestRunner
                     {
                         string sn = cmb.SelectedItem as string;
                         if (string.IsNullOrEmpty(sn)) return;
-                        if (_paymentDateOverrides.ContainsKey(sn)) { txtDate.Text = _paymentDateOverrides[sn]; return; }
-                        if (_excelReader != null)
+                        if (_testDb != null && !string.IsNullOrEmpty(bulkOrg))
                         {
-                            var sd = _excelReader.ReadSheet(sn);
+                            txtDate.Text = _testDb.GetPaymentDateForSheet(bulkOrg, sn);
+                        }
+                        else
+                        {
                             txtDate.Text = "";
-                            if (sd != null && sd.Cases != null)
-                            {
-                                foreach (var c in sd.Cases)
-                                {
-                                    if (!string.IsNullOrWhiteSpace(c.PaymentDate)) { txtDate.Text = c.PaymentDate; break; }
-                                }
-                            }
                         }
                     }
                     catch { }
@@ -1245,7 +1624,7 @@ namespace AutoTestRunner
 
                 var lblHint = new Label
                 {
-                    Text = "※ この変更はセッション内でのみ有効です。Excelファイル自体は変更されません。",
+                    Text = "※ この変更はDBに保存されます。次回起動時にも有効です。",
                     Left = 12, Top = 90, Width = 480, Height = 30,
                     ForeColor = System.Drawing.Color.DimGray
                 };
@@ -1257,9 +1636,15 @@ namespace AutoTestRunner
                 btnClear.Click += (s, e) =>
                 {
                     string sn = cmb.SelectedItem as string;
-                    if (!string.IsNullOrEmpty(sn) && _paymentDateOverrides.ContainsKey(sn))
+                    if (!string.IsNullOrEmpty(sn))
                     {
-                        _paymentDateOverrides.Remove(sn);
+                        if (_paymentDateOverrides.ContainsKey(sn)) _paymentDateOverrides.Remove(sn);
+                        try
+                        {
+                            if (_testDb != null && !string.IsNullOrEmpty(bulkOrg))
+                                _testDb.DeletePaymentDateOverride(bulkOrg, sn);
+                        }
+                        catch { }
                         AppendLog(LogLevel.Info, string.Format("シート '{0}' の公金日オーバーライドを解除しました。", sn));
                     }
                     dlg.DialogResult = DialogResult.Cancel;
@@ -1280,8 +1665,15 @@ namespace AutoTestRunner
                         return;
                     }
                     _paymentDateOverrides[sn] = d;
+                    // DBに永続化
+                    try
+                    {
+                        if (_testDb != null && !string.IsNullOrEmpty(bulkOrg))
+                            _testDb.SavePaymentDateOverride(bulkOrg, sn, d);
+                    }
+                    catch { }
                     AppendLog(LogLevel.Info,
-                        string.Format("シート '{0}' の公金日を '{1}' に一括変更しました。(セッション内オーバーライド)", sn, d));
+                        string.Format("シート '{0}' の公金日を '{1}' に変更しました。", sn, d));
                 }
             }
         }
@@ -1313,8 +1705,10 @@ namespace AutoTestRunner
         /// <summary>
         /// 団体選択ページへ遷移し、指定の団体名・公金日でダッシュボードまで移動する
         /// </summary>
-        private async Task<bool> NavigateToOrgAndDashboardAsync(string orgName, string paymentDate)
+        private async Task<bool> NavigateToOrgAndDashboardAsync(string orgName, string paymentDate,
+            System.Threading.CancellationToken ct = default(System.Threading.CancellationToken))
         {
+            ct.ThrowIfCancellationRequested();
             string currentUrl = _browser.GetCurrentUrl();
             AppendLog(LogLevel.Info, string.Format("団体選択ページへ遷移中... (現在URL: {0})", currentUrl));
 
@@ -1333,7 +1727,7 @@ namespace AutoTestRunner
                     return false;
                 }
             }
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, ct);
 
             // 公金日付きで行をクリック
             if (!string.IsNullOrEmpty(paymentDate))
@@ -1362,14 +1756,14 @@ namespace AutoTestRunner
                 return false;
             }
 
-            bool dashOk = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000);
+            bool dashOk = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000, ct);
             if (!dashOk)
             {
                 AppendLog(LogLevel.Error, "ダッシュボードへの遷移に失敗しました");
                 return false;
             }
 
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, ct);
             AppendLog(LogLevel.Success, string.Format("ダッシュボード ({0}) に遷移しました", paymentDate));
             return true;
         }
@@ -1380,12 +1774,29 @@ namespace AutoTestRunner
         /// </summary>
         private async void btnLogin_Click(object sender, EventArgs e)
         {
+            if (_operationRunning)
+            {
+                AppendLog(LogLevel.Warn, "前の処理がまだ完了していません。完了をお待ちください。");
+                return;
+            }
+            _operationRunning = true;
             SaveConfigFromUI();
             SetButtonsEnabled(false, true);
             _loginCts = new System.Threading.CancellationTokenSource();
 
             try
             {
+                // キャッシュ/Cookieを削除してクリーンな状態からログイン
+                try
+                {
+                    await _browser.ClearBrowsingDataAsync();
+                    AppendLog(LogLevel.Info, "キャッシュ/Cookieを削除しました");
+                }
+                catch (Exception clearEx)
+                {
+                    AppendLog(LogLevel.Warn, string.Format("キャッシュ削除エラー: {0}", clearEx.Message));
+                }
+
                 EnsureEngine();
 
                 bool loginOk = await _engine.LoginAndNavigateAsync();
@@ -1472,12 +1883,30 @@ namespace AutoTestRunner
                 AppendLog(LogLevel.Success,
                     string.Format("団体一覧 {0}件を取得しました。団体を選択してテストを実行してください。", uniqueNames.Count));
 
+                // 団体一覧をDBにキャッシュ（次回起動時にログイン前でも表示可能にする）
+                try
+                {
+                    if (_testDb != null) _testDb.SaveCachedOrganizations(uniqueNames);
+                }
+                catch (Exception cacheEx)
+                {
+                    AppendLog(LogLevel.Warn, string.Format("団体キャッシュ保存エラー: {0}", cacheEx.Message));
+                }
+
                 _loggedIn = true;
                 SetButtonsEnabled(true, false);
+            }
+            catch (OperationCanceledException)
+            {
+                AppendLog(LogLevel.Warn, "ログインが中断されました。");
             }
             catch (Exception ex)
             {
                 AppendLog(LogLevel.Error, string.Format("ログインエラー: {0}", ex.Message));
+            }
+            finally
+            {
+                _operationRunning = false;
                 SetButtonsEnabled(true, false);
             }
         }
@@ -1527,9 +1956,24 @@ namespace AutoTestRunner
         /// </summary>
         private async void btnRunSheet_Click(object sender, EventArgs e)
         {
-            if (_excelReader == null)
+            if (_operationRunning)
             {
-                MessageBox.Show("テストデータファイルが読み込まれていません。",
+                AppendLog(LogLevel.Warn, "前の処理がまだ完了していません。完了をお待ちください。");
+                return;
+            }
+
+            // DB取り込み済みデータがなく、Excel も未読み込みの場合はエラー
+            bool hasDbData = false;
+            string preOrg = "";
+            if (cmbOrganization != null && cmbOrganization.SelectedIndex >= 0
+                && cmbOrganization.SelectedItem != null)
+                preOrg = cmbOrganization.SelectedItem.ToString();
+            if (_testDb != null && !string.IsNullOrEmpty(preOrg))
+                hasDbData = _testDb.HasImportedData(preOrg);
+
+            if (!hasDbData && _excelReader == null)
+            {
+                MessageBox.Show("テストデータが取り込まれていません。Excelファイルを選択して取り込みを行ってください。",
                     "エラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -1541,6 +1985,7 @@ namespace AutoTestRunner
                 return;
             }
 
+            _operationRunning = true;
             EnsureEngine();
 
             SaveConfigFromUI();
@@ -1571,15 +2016,31 @@ namespace AutoTestRunner
                 // --- 団体決定処理（旧btnSelectOrg_Click相当） ---
                 _config.TargetOrganization = orgName;
 
-                // 現在選択中のシート名を保持
+                // 現在選択中のシート名を保持（リスト再構築で失われるため）
                 string selectedSheetBefore = null;
                 if (cmbSheet.SelectedIndex > 0 && cmbSheet.SelectedItem != null)
                 {
                     selectedSheetBefore = cmbSheet.SelectedItem.ToString();
                 }
 
-                // Excelテストデータの再読み込み
-                LoadTestSheets();
+                // DB取り込み済みデータがあればシートリストをDBから取得
+                bool useDbData = _testDb != null && _testDb.HasImportedData(orgName);
+                if (useDbData)
+                {
+                    RefreshSheetListFromDb(orgName);
+                }
+                else
+                {
+                    // Excelテストデータの再読み込み
+                    LoadTestSheets();
+
+                    if (_excelReader == null)
+                    {
+                        AppendLog(LogLevel.Error, "Excelテストデータを読み込めませんでした。");
+                        SetButtonsEnabled(true, false);
+                        return;
+                    }
+                }
 
                 // 選択中だったシートを復元
                 if (selectedSheetBefore != null)
@@ -1589,13 +2050,6 @@ namespace AutoTestRunner
                     {
                         cmbSheet.SelectedIndex = restoredIdx;
                     }
-                }
-
-                if (_excelReader == null)
-                {
-                    AppendLog(LogLevel.Error, "Excelテストデータを読み込めませんでした。");
-                    SetButtonsEnabled(true, false);
-                    return;
                 }
 
                 // テスト結果は常にDBに蓄積する (上書き・スキップなし)
@@ -1658,7 +2112,20 @@ namespace AutoTestRunner
                     }
 
                     string sheetName = sheetsToRun[si];
-                    TestSheetData sheetData = _excelReader.ReadSheet(sheetName);
+                    TestSheetData sheetData;
+                    if (useDbData)
+                    {
+                        sheetData = LoadTestSheetFromDb(orgName, sheetName);
+                    }
+                    else
+                    {
+                        sheetData = _excelReader.ReadSheet(sheetName);
+                    }
+                    if (sheetData == null)
+                    {
+                        AppendLog(LogLevel.Warn, string.Format("シート '{0}' のデータを読み込めませんでした", sheetName));
+                        continue;
+                    }
                     ApplyPaymentDateOverride(sheetData);
 
                     if (sheetData.Cases.Count == 0)
@@ -1760,12 +2227,12 @@ namespace AutoTestRunner
                     for (int navRetry = 0; navRetry < ENTRY_NAV_MAX_RETRY; navRetry++)
                     {
                         if (_entryCts.Token.IsCancellationRequested) break;
-                        navOk = await NavigateToOrgAndDashboardAsync(orgName, paymentDate);
+                        navOk = await NavigateToOrgAndDashboardAsync(orgName, paymentDate, _entryCts.Token);
                         if (navOk) break;
                         AppendLog(LogLevel.Warn,
                             string.Format("シート '{0}' 公金日 '{1}': ダッシュボード遷移失敗 ({2}/{3})。リトライします...",
                                 sheetName, paymentDate, navRetry + 1, ENTRY_NAV_MAX_RETRY));
-                        await Task.Delay(1500);
+                        await Task.Delay(1500, _entryCts.Token);
                     }
                     if (!navOk)
                     {
@@ -1796,13 +2263,13 @@ namespace AutoTestRunner
                     }
 
                     // Step 3: エントリー画面への遷移を待つ
-                    bool onEntryPage = await _browser.WaitForUrlContainsAsync("/tp/entry/", 120000);
+                    bool onEntryPage = await _browser.WaitForUrlContainsAsync("/tp/entry/", 120000, _entryCts.Token);
                     if (!onEntryPage)
                     {
                         AppendLog(LogLevel.Error, "エントリー画面への遷移に失敗しました");
                         continue;
                     }
-                    await Task.Delay(_config.DefaultWaitMs);
+                    await Task.Delay(_config.DefaultWaitMs, _entryCts.Token);
 
                     AppendLog(LogLevel.Success, "エントリー画面に遷移しました");
 
@@ -1818,7 +2285,7 @@ namespace AutoTestRunner
                     }
 
                     // Step 5: ダッシュボードに戻る（まだ戻っていなければ）
-                    bool onDash = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 5000);
+                    bool onDash = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 5000, _entryCts.Token);
                     if (!onDash)
                     {
                         // 完了ダイアログの場合
@@ -1826,12 +2293,12 @@ namespace AutoTestRunner
                         if (noMore)
                         {
                             await _browser.ClickDialogDashboardButtonAsync();
-                            await Task.Delay(_config.DefaultWaitMs);
+                            await Task.Delay(_config.DefaultWaitMs, _entryCts.Token);
                         }
                         else
                         {
                             await _browser.ClickBackToDashboardAsync();
-                            await Task.Delay(_config.DefaultWaitMs);
+                            await Task.Delay(_config.DefaultWaitMs, _entryCts.Token);
                         }
                     }
 
@@ -1850,12 +2317,17 @@ namespace AutoTestRunner
                 AppendLog(LogLevel.Info,
                     string.Format("=== 全エントリーテスト完了: {0}/{1} Pass ===", passed, total));
             }
+            catch (OperationCanceledException)
+            {
+                AppendLog(LogLevel.Warn, "エントリーテストが中断されました。");
+            }
             catch (Exception ex)
             {
                 AppendLog(LogLevel.Error, string.Format("エントリーテスト実行エラー: {0}", ex.Message));
             }
             finally
             {
+                _operationRunning = false;
                 SetButtonsEnabled(true, false);
             }
         }
@@ -1901,6 +2373,12 @@ namespace AutoTestRunner
             if (!cancelled)
             {
                 AppendLog(LogLevel.Info, "中断対象の処理はありません。");
+            }
+            else
+            {
+                // 中断要求後、即座にUIを有効化してユーザー操作を受け付ける
+                _loggedIn = true;
+                SetButtonsEnabled(true, false);
             }
         }
 
@@ -2347,13 +2825,13 @@ namespace AutoTestRunner
                 AppendLog(LogLevel.Error, string.Format("[再テスト] エントリーボタンをクリックできませんでした (帳票名: {0})", formName));
                 return false;
             }
-            bool onEntry = await _browser.WaitForUrlContainsAsync("/tp/entry/", 120000);
+            bool onEntry = await _browser.WaitForUrlContainsAsync("/tp/entry/", 120000, _entryCts.Token);
             if (!onEntry)
             {
                 AppendLog(LogLevel.Error, "[再テスト] エントリー画面への遷移に失敗しました");
                 return false;
             }
-            await System.Threading.Tasks.Task.Delay(_config.DefaultWaitMs);
+            await System.Threading.Tasks.Task.Delay(_config.DefaultWaitMs, _entryCts.Token);
             AppendLog(LogLevel.Success, "[再テスト] エントリー画面に遷移しました");
             return true;
         }

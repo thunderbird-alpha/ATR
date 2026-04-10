@@ -127,6 +127,66 @@ namespace AutoTestRunner.Services
                 {
                     cmd.ExecuteNonQuery();
                 }
+
+                // 団体一覧キャッシュテーブル（前回ログイン時の一覧を保存）
+                string sql3 = @"
+                    CREATE TABLE IF NOT EXISTS cached_organizations (
+                        name TEXT PRIMARY KEY,
+                        updated_at TEXT
+                    );
+                ";
+                using (var cmd = new SQLiteCommand(sql3, conn))
+                {
+                    cmd.ExecuteNonQuery();
+                }
+
+                // テストデータ取り込みテーブル
+                string sql4 = @"
+                    CREATE TABLE IF NOT EXISTS imported_sheets (
+                        organization TEXT NOT NULL,
+                        sheet_name TEXT NOT NULL,
+                        form_id TEXT,
+                        check_type TEXT,
+                        imported_at TEXT,
+                        PRIMARY KEY (organization, sheet_name)
+                    );
+                    CREATE TABLE IF NOT EXISTS imported_test_cases (
+                        organization TEXT NOT NULL,
+                        test_case_no TEXT NOT NULL,
+                        sheet_name TEXT NOT NULL,
+                        form_name TEXT,
+                        payment_date TEXT,
+                        batch_seq_no TEXT,
+                        category TEXT,
+                        normal_or_abnormal TEXT,
+                        target_no TEXT,
+                        target_item TEXT,
+                        check_content TEXT,
+                        input_values TEXT,
+                        expected_result TEXT,
+                        imported_at TEXT,
+                        PRIMARY KEY (organization, test_case_no)
+                    );
+                ";
+                using (var cmd = new SQLiteCommand(sql4, conn))
+                {
+                    cmd.ExecuteNonQuery();
+                }
+
+                // 公金日オーバーライドテーブル（シートごとの公金日変更を永続化）
+                string sql5 = @"
+                    CREATE TABLE IF NOT EXISTS payment_date_overrides (
+                        organization TEXT NOT NULL,
+                        sheet_name TEXT NOT NULL,
+                        payment_date TEXT NOT NULL,
+                        updated_at TEXT,
+                        PRIMARY KEY (organization, sheet_name)
+                    );
+                ";
+                using (var cmd = new SQLiteCommand(sql5, conn))
+                {
+                    cmd.ExecuteNonQuery();
+                }
             }
         }
 
@@ -197,6 +257,351 @@ namespace AutoTestRunner.Services
                     tx.Commit();
                 }
             }
+        }
+
+        // ================================================
+        // 団体一覧キャッシュ (ログイン時に保存、起動時に復元)
+        // ================================================
+
+        /// <summary>
+        /// 前回ログイン時の団体一覧をDBに保存する（全件置換）
+        /// </summary>
+        public void SaveCachedOrganizations(List<string> names)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                using (var tx = conn.BeginTransaction())
+                {
+                    using (var del = new SQLiteCommand("DELETE FROM cached_organizations", conn, tx))
+                    {
+                        del.ExecuteNonQuery();
+                    }
+                    if (names != null)
+                    {
+                        string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                        using (var ins = new SQLiteCommand(
+                            "INSERT INTO cached_organizations (name, updated_at) VALUES (@n, @u)",
+                            conn, tx))
+                        {
+                            ins.Parameters.Add("@n", System.Data.DbType.String);
+                            ins.Parameters.Add("@u", System.Data.DbType.String);
+                            foreach (var n in names)
+                            {
+                                if (string.IsNullOrEmpty(n)) continue;
+                                ins.Parameters["@n"].Value = n;
+                                ins.Parameters["@u"].Value = now;
+                                ins.ExecuteNonQuery();
+                            }
+                        }
+                    }
+                    tx.Commit();
+                }
+            }
+        }
+
+        /// <summary>
+        /// キャッシュ済みの団体一覧を取得する
+        /// </summary>
+        public List<string> GetCachedOrganizations()
+        {
+            var list = new List<string>();
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                using (var cmd = new SQLiteCommand(
+                    "SELECT name FROM cached_organizations ORDER BY name", conn))
+                {
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            list.Add(reader.GetString(0));
+                        }
+                    }
+                }
+            }
+            return list;
+        }
+
+        // ================================================
+        // テストデータ取り込み (Excel → DB)
+        // ================================================
+
+        /// <summary>
+        /// 取り込みシートのメタデータを保存（INSERT OR REPLACE）
+        /// </summary>
+        public void SaveImportedSheet(string organization, string sheetName, string formId, string checkType)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                string sql = @"INSERT OR REPLACE INTO imported_sheets
+                    (organization, sheet_name, form_id, check_type, imported_at)
+                    VALUES (@org, @sn, @fid, @ct, @at)";
+                using (var cmd = new SQLiteCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    cmd.Parameters.AddWithValue("@fid", formId ?? "");
+                    cmd.Parameters.AddWithValue("@ct", checkType ?? "");
+                    cmd.Parameters.AddWithValue("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 取り込み済みシート一覧を返す
+        /// </summary>
+        public List<string> GetImportedSheetNames(string organization)
+        {
+            var list = new List<string>();
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                string sql = "SELECT sheet_name FROM imported_sheets WHERE organization=@org ORDER BY sheet_name";
+                using (var cmd = new SQLiteCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read()) list.Add(reader.GetString(0));
+                    }
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 取り込みシートのメタデータを取得
+        /// </summary>
+        public ImportedSheetInfo GetImportedSheet(string organization, string sheetName)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                string sql = "SELECT form_id, check_type FROM imported_sheets WHERE organization=@org AND sheet_name=@sn";
+                using (var cmd = new SQLiteCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        if (!reader.Read()) return null;
+                        var info = new ImportedSheetInfo();
+                        info.FormId = reader["form_id"] as string ?? "";
+                        info.CheckType = reader["check_type"] as string ?? "";
+                        return info;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// テストケースを1件保存（INSERT OR REPLACE）
+        /// </summary>
+        public void SaveImportedTestCase(string organization, string testCaseNo, string sheetName,
+            string formName, string paymentDate, string batchSeqNo, string category,
+            string normalOrAbnormal, string targetNo, string targetItem,
+            string checkContent, string inputValuesJson, string expectedResult)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                string sql = @"INSERT OR REPLACE INTO imported_test_cases
+                    (organization, test_case_no, sheet_name, form_name, payment_date,
+                     batch_seq_no, category, normal_or_abnormal, target_no, target_item,
+                     check_content, input_values, expected_result, imported_at)
+                    VALUES (@org, @tcn, @sn, @fn, @pd, @bsn, @cat, @na, @tno, @ti,
+                            @cc, @iv, @er, @at)";
+                using (var cmd = new SQLiteCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@tcn", testCaseNo ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    cmd.Parameters.AddWithValue("@fn", formName ?? "");
+                    cmd.Parameters.AddWithValue("@pd", paymentDate ?? "");
+                    cmd.Parameters.AddWithValue("@bsn", batchSeqNo ?? "");
+                    cmd.Parameters.AddWithValue("@cat", category ?? "");
+                    cmd.Parameters.AddWithValue("@na", normalOrAbnormal ?? "");
+                    cmd.Parameters.AddWithValue("@tno", targetNo ?? "");
+                    cmd.Parameters.AddWithValue("@ti", targetItem ?? "");
+                    cmd.Parameters.AddWithValue("@cc", checkContent ?? "");
+                    cmd.Parameters.AddWithValue("@iv", inputValuesJson ?? "");
+                    cmd.Parameters.AddWithValue("@er", expectedResult ?? "");
+                    cmd.Parameters.AddWithValue("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 指定団体・シートの取り込み済みテストケース一覧を返す
+        /// </summary>
+        public List<ImportedTestCaseRecord> GetImportedTestCases(string organization, string sheetName)
+        {
+            var list = new List<ImportedTestCaseRecord>();
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                string sql = @"SELECT test_case_no, sheet_name, form_name, payment_date,
+                    batch_seq_no, category, normal_or_abnormal, target_no, target_item,
+                    check_content, input_values, expected_result
+                    FROM imported_test_cases
+                    WHERE organization=@org AND sheet_name=@sn
+                    ORDER BY test_case_no";
+                using (var cmd = new SQLiteCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            var rec = new ImportedTestCaseRecord();
+                            rec.TestCaseNo = reader["test_case_no"] as string ?? "";
+                            rec.SheetName = reader["sheet_name"] as string ?? "";
+                            rec.FormName = reader["form_name"] as string ?? "";
+                            rec.PaymentDate = reader["payment_date"] as string ?? "";
+                            rec.BatchSeqNo = reader["batch_seq_no"] as string ?? "";
+                            rec.Category = reader["category"] as string ?? "";
+                            rec.NormalOrAbnormal = reader["normal_or_abnormal"] as string ?? "";
+                            rec.TargetNo = reader["target_no"] as string ?? "";
+                            rec.TargetItem = reader["target_item"] as string ?? "";
+                            rec.CheckContent = reader["check_content"] as string ?? "";
+                            rec.InputValuesJson = reader["input_values"] as string ?? "";
+                            rec.ExpectedResult = reader["expected_result"] as string ?? "";
+                            list.Add(rec);
+                        }
+                    }
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 指定団体に取り込み済みデータが存在するか
+        /// </summary>
+        public bool HasImportedData(string organization)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                using (var cmd = new SQLiteCommand(
+                    "SELECT COUNT(*) FROM imported_test_cases WHERE organization=@org", conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+                }
+            }
+        }
+
+        // ================================================
+        // 公金日オーバーライド (永続化)
+        // ================================================
+
+        /// <summary>
+        /// 公金日オーバーライドを保存
+        /// </summary>
+        public void SavePaymentDateOverride(string organization, string sheetName, string paymentDate)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                string sql = @"INSERT OR REPLACE INTO payment_date_overrides
+                    (organization, sheet_name, payment_date, updated_at)
+                    VALUES (@org, @sn, @pd, @at)";
+                using (var cmd = new SQLiteCommand(sql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    cmd.Parameters.AddWithValue("@pd", paymentDate ?? "");
+                    cmd.Parameters.AddWithValue("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 公金日オーバーライドを削除
+        /// </summary>
+        public void DeletePaymentDateOverride(string organization, string sheetName)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                using (var cmd = new SQLiteCommand(
+                    "DELETE FROM payment_date_overrides WHERE organization=@org AND sheet_name=@sn", conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 指定団体の全公金日オーバーライドを取得
+        /// </summary>
+        public Dictionary<string, string> LoadPaymentDateOverrides(string organization)
+        {
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                using (var cmd = new SQLiteCommand(
+                    "SELECT sheet_name, payment_date FROM payment_date_overrides WHERE organization=@org", conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            string sn = reader["sheet_name"] as string ?? "";
+                            string pd = reader["payment_date"] as string ?? "";
+                            if (!string.IsNullOrEmpty(sn)) map[sn] = pd;
+                        }
+                    }
+                }
+            }
+            return map;
+        }
+
+        /// <summary>
+        /// 指定団体のシートごとの公金日を取得（オーバーライド優先、なければ imported_test_cases から）
+        /// </summary>
+        public string GetPaymentDateForSheet(string organization, string sheetName)
+        {
+            using (var conn = new SQLiteConnection(_connectionString))
+            {
+                conn.Open();
+                // まずオーバーライドをチェック
+                using (var cmd = new SQLiteCommand(
+                    "SELECT payment_date FROM payment_date_overrides WHERE organization=@org AND sheet_name=@sn", conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    object val = cmd.ExecuteScalar();
+                    if (val != null && val != DBNull.Value)
+                    {
+                        string pd = val as string;
+                        if (!string.IsNullOrEmpty(pd)) return pd;
+                    }
+                }
+                // なければ imported_test_cases の先頭ケースから取得
+                using (var cmd = new SQLiteCommand(
+                    @"SELECT payment_date FROM imported_test_cases
+                      WHERE organization=@org AND sheet_name=@sn AND payment_date <> ''
+                      LIMIT 1", conn))
+                {
+                    cmd.Parameters.AddWithValue("@org", organization ?? "");
+                    cmd.Parameters.AddWithValue("@sn", sheetName ?? "");
+                    object val = cmd.ExecuteScalar();
+                    if (val != null && val != DBNull.Value) return val as string ?? "";
+                }
+            }
+            return "";
         }
 
         /// <summary>
@@ -809,5 +1214,33 @@ namespace AutoTestRunner.Services
             CdRewriteNote = "";
             ExecutedAt = DateTime.Now;
         }
+    }
+
+    /// <summary>
+    /// 取り込みシートのメタデータ
+    /// </summary>
+    public class ImportedSheetInfo
+    {
+        public string FormId;
+        public string CheckType;
+    }
+
+    /// <summary>
+    /// 取り込み済みテストケースレコード
+    /// </summary>
+    public class ImportedTestCaseRecord
+    {
+        public string TestCaseNo;
+        public string SheetName;
+        public string FormName;
+        public string PaymentDate;
+        public string BatchSeqNo;
+        public string Category;
+        public string NormalOrAbnormal;
+        public string TargetNo;
+        public string TargetItem;
+        public string CheckContent;
+        public string InputValuesJson;
+        public string ExpectedResult;
     }
 }

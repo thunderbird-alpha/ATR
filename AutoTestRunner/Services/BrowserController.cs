@@ -110,6 +110,17 @@ namespace AutoTestRunner.Services
         }
 
         /// <summary>
+        /// WebView2のキャッシュ・Cookie・閲覧データをすべて削除する
+        /// </summary>
+        public async Task ClearBrowsingDataAsync()
+        {
+            if (_webView != null && _webView.CoreWebView2 != null)
+            {
+                await _webView.CoreWebView2.Profile.ClearBrowsingDataAsync();
+            }
+        }
+
+        /// <summary>
         /// 指定URLに遷移して読み込み完了まで待機（タイムアウト付き）
         /// </summary>
         public async Task NavigateAsync(string url, int timeoutMs = 120000)
@@ -146,15 +157,17 @@ namespace AutoTestRunner.Services
         /// <summary>
         /// URLが指定パターンを含むまで待機
         /// </summary>
-        public async Task<bool> WaitForUrlContainsAsync(string urlPart, int timeoutMs)
+        public async Task<bool> WaitForUrlContainsAsync(string urlPart, int timeoutMs,
+            System.Threading.CancellationToken ct = default(System.Threading.CancellationToken))
         {
             int elapsed = 0;
             int interval = 300;
             while (elapsed < timeoutMs)
             {
+                ct.ThrowIfCancellationRequested();
                 string current = GetCurrentUrl();
                 if (current.Contains(urlPart)) return true;
-                await Task.Delay(interval);
+                await Task.Delay(interval, ct);
                 elapsed += interval;
             }
             return false;
@@ -1169,21 +1182,23 @@ namespace AutoTestRunner.Services
         ///   ・帳票名が空でないこと
         ///   ・上記の状態が連続でN回確認できること
         /// </summary>
-        public async Task WaitForEntryPageReadyAsync(int maxWaitMs = 30000)
+        public async Task WaitForEntryPageReadyAsync(int maxWaitMs = 30000,
+            System.Threading.CancellationToken ct = default(System.Threading.CancellationToken))
         {
             int elapsed = 0;
             int stableCount = 0;
             string lastName = null;
             while (elapsed < maxWaitMs)
             {
+                ct.ThrowIfCancellationRequested();
                 bool loading = await IsEntryPageLoadingAsync();
-                if (loading) { stableCount = 0; lastName = null; await Task.Delay(300); elapsed += 300; continue; }
+                if (loading) { stableCount = 0; lastName = null; await Task.Delay(300, ct); elapsed += 300; continue; }
                 var info = await GetEntryPageInfoAsync();
                 string name = info.formName ?? "";
-                if (string.IsNullOrWhiteSpace(name)) { stableCount = 0; lastName = null; await Task.Delay(300); elapsed += 300; continue; }
+                if (string.IsNullOrWhiteSpace(name)) { stableCount = 0; lastName = null; await Task.Delay(300, ct); elapsed += 300; continue; }
                 if (name == lastName) { stableCount++; if (stableCount >= 2) return; }
                 else { stableCount = 1; lastName = name; }
-                await Task.Delay(300);
+                await Task.Delay(300, ct);
                 elapsed += 300;
             }
         }
@@ -1193,12 +1208,14 @@ namespace AutoTestRunner.Services
         /// 固定時間待機の代わりに、DOM上に候補要素が出現するのをポーリングで検知する。
         /// 連続 2 回 候補が見つかれば「表示完了」とみなす。
         /// </summary>
-        public async Task WaitForSvFormListReadyAsync(int maxWaitMs = 15000)
+        public async Task WaitForSvFormListReadyAsync(int maxWaitMs = 15000,
+            System.Threading.CancellationToken ct = default(System.Threading.CancellationToken))
         {
             int elapsed = 0;
             int stableCount = 0;
             while (elapsed < maxWaitMs)
             {
+                ct.ThrowIfCancellationRequested();
                 string count = CleanScriptResult(await ExecuteScriptAsync(@"
                     (function() {
                         var items = document.querySelectorAll('div, li, span, a, button, label, p, td');
@@ -1221,7 +1238,7 @@ namespace AutoTestRunner.Services
                 {
                     stableCount = 0;
                 }
-                await Task.Delay(200);
+                await Task.Delay(200, ct);
                 elapsed += 200;
             }
         }
@@ -1230,16 +1247,18 @@ namespace AutoTestRunner.Services
         /// ローディングスピナーが安定して消えるまで待機
         /// (連続2回 idle が観測されるまで。最大 maxWaitMs)
         /// </summary>
-        public async Task WaitForLoadingClearedAsync(int maxWaitMs = 30000)
+        public async Task WaitForLoadingClearedAsync(int maxWaitMs = 30000,
+            System.Threading.CancellationToken ct = default(System.Threading.CancellationToken))
         {
             int elapsed = 0;
             int idleCount = 0;
             while (elapsed < maxWaitMs)
             {
+                ct.ThrowIfCancellationRequested();
                 bool loading = await IsEntryPageLoadingAsync();
                 if (loading) { idleCount = 0; }
                 else { idleCount++; if (idleCount >= 2) return; }
-                await Task.Delay(300);
+                await Task.Delay(300, ct);
                 elapsed += 300;
             }
         }

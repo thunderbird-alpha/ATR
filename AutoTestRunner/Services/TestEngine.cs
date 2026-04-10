@@ -220,16 +220,16 @@ namespace AutoTestRunner.Services
                     if (i > 0)
                     {
                         await _browser.ReloadPageAsync();
-                        await Task.Delay(_config.DefaultWaitMs);
+                        await Task.Delay(_config.DefaultWaitMs, _cts.Token);
                     }
 
                     // 全入力フィールドに値を設定
                     await _browser.FillEntryFieldsAsync(tc.InputValues);
-                    await Task.Delay(500);
+                    await Task.Delay(500, _cts.Token);
 
                     // 確定ボタンクリック
                     await _browser.ClickConfirmNextAsync();
-                    await Task.Delay(_config.DefaultWaitMs);
+                    await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
                     // バリデーションエラーを取得（フィールド別）
                     var fieldErrors = await _browser.GetAllFieldValidationErrorsAsync();
@@ -274,14 +274,14 @@ namespace AutoTestRunner.Services
                     i + 1, sheetData.Cases.Count, tc.TestCaseNo));
 
                 await _browser.FillEntryFieldsAsync(tc.InputValues);
-                await Task.Delay(500);
+                await Task.Delay(500, _cts.Token);
                 await _browser.ClickConfirmNextAsync();
-                await Task.Delay(_config.DefaultWaitMs);
+                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
             }
 
             // ダッシュボードに戻る
             await _browser.ClickBackToDashboardAsync();
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
             // Phase 2: 全ケースについてベリファイ入力（同じ値）
             Log(LogLevel.Info, "--- Phase 2: ベリファイ入力 ---");
@@ -290,7 +290,7 @@ namespace AutoTestRunner.Services
             // （具体的な帳票種類は画面の状態に依存するため、
             //   ベリファイ件数 > 0 のボタンを探す）
             await ClickFirstAvailableButton("verify");
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
             for (int i = 0; i < sheetData.Cases.Count; i++)
             {
@@ -301,14 +301,14 @@ namespace AutoTestRunner.Services
                     i + 1, sheetData.Cases.Count, tc.TestCaseNo));
 
                 await _browser.FillEntryFieldsAsync(tc.InputValues);
-                await Task.Delay(500);
+                await Task.Delay(500, _cts.Token);
                 await _browser.ClickConfirmNextAsync();
-                await Task.Delay(_config.DefaultWaitMs);
+                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
             }
 
             // ダッシュボードに戻る
             await _browser.ClickBackToDashboardAsync();
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
             // Phase 3: 整合性チェック実行
             Log(LogLevel.Info, "--- Phase 3: 整合性チェック ---");
@@ -350,11 +350,12 @@ namespace AutoTestRunner.Services
         /// </summary>
         public async Task<bool> LoginAndNavigateAsync()
         {
+            _cts = new CancellationTokenSource();
             Log(LogLevel.Info, "ログイン開始...");
             await _browser.NavigateAsync(_config.LoginUrl);
 
             await _browser.LoginAsync(_config.LoginId, _config.Password);
-            bool loginOk = await _browser.WaitForUrlContainsAsync("/tp/lgselect", 120000);
+            bool loginOk = await _browser.WaitForUrlContainsAsync("/tp/lgselect", 120000, _cts.Token);
             if (!loginOk)
             {
                 Log(LogLevel.Error, "ログイン失敗: 団体選択ページに遷移しませんでした");
@@ -369,6 +370,7 @@ namespace AutoTestRunner.Services
         /// </summary>
         public async Task<bool> SelectOrganizationAsync(string clickType)
         {
+            _cts = new CancellationTokenSource();
             Log(LogLevel.Info, string.Format("団体選択: {0} 対象の行を検索...", _config.TargetOrganization));
             bool clicked = await _browser.ClickOrganizationRowAsync(_config.TargetOrganization, clickType);
 
@@ -378,7 +380,7 @@ namespace AutoTestRunner.Services
                 return false;
             }
 
-            bool dashOk = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000);
+            bool dashOk = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000, _cts.Token);
             if (!dashOk)
             {
                 Log(LogLevel.Error, "ダッシュボードへの遷移に失敗しました");
@@ -396,6 +398,7 @@ namespace AutoTestRunner.Services
         /// </summary>
         public async Task<int> ProcessSvConfirmAsync(string formIdPrefix, string formTypeName, int count)
         {
+            _cts = new CancellationTokenSource();
             Log(LogLevel.Info, string.Format("帳票判定SV確認: ID={0}, 名前={1}, {2}件処理",
                 string.IsNullOrEmpty(formIdPrefix) ? "(自動)" : formIdPrefix,
                 string.IsNullOrEmpty(formTypeName) ? "(自動)" : formTypeName,
@@ -409,13 +412,13 @@ namespace AutoTestRunner.Services
                 return 0;
             }
 
-            bool onSvPage = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000);
+            bool onSvPage = await _browser.WaitForUrlContainsAsync("form-decision-sv-confirm", 120000, _cts.Token);
             if (!onSvPage)
             {
                 Log(LogLevel.Error, "帳票判定SV確認画面への遷移に失敗しました");
                 return 0;
             }
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
             int confirmed = 0;
             for (int i = 0; i < count; i++)
@@ -441,13 +444,13 @@ namespace AutoTestRunner.Services
                     await _browser.ClickSkipFormAsync();
                 }
 
-                await Task.Delay(_config.DefaultWaitMs);
+                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
                 RaiseProgress(i + 1, count);
             }
 
             // ダッシュボードに戻る
             await _browser.ClickBackToDashboardAsync();
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
             Log(LogLevel.Info, string.Format("帳票判定SV確認完了: {0}/{1}件確定", confirmed, count));
             return confirmed;
@@ -553,7 +556,7 @@ namespace AutoTestRunner.Services
                                 runSkipped++;
                             }
                             await _browser.ClickDialogDashboardButtonAsync();
-                            await Task.Delay(_config.DefaultWaitMs);
+                            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
                             break;
                         }
 
@@ -611,13 +614,13 @@ namespace AutoTestRunner.Services
                         // 前回の正常系で帳票が進んだ場合、ページ読み込みを待つ
                         if (entryConsumed)
                         {
-                            await Task.Delay(_config.DefaultWaitMs);
+                            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
                             entryConsumed = false;
                         }
 
                         // エントリー画面の描画が落ち着くまで待機
                         // (スピナー消失 + 帳票名が空でない状態が安定するまで)
-                        await _browser.WaitForEntryPageReadyAsync(30000);
+                        await _browser.WaitForEntryPageReadyAsync(30000, _cts.Token);
                         // ヘッダ情報取得（実際のバッチ連番を記録）
                         var pageInfo = await _browser.GetEntryPageInfoAsync();
                         actualBatchSeqNo = pageInfo.batchSeqNo ?? "";
@@ -652,7 +655,7 @@ namespace AutoTestRunner.Services
                             }
 
                             await _browser.ClickEntrySkipAsync();
-                            await Task.Delay(_config.DefaultWaitMs);
+                            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
                             // スキップ後、次の帳票が表示されるので同じケースをリトライ
                             i--;
@@ -662,10 +665,10 @@ namespace AutoTestRunner.Services
 
                         // 入力前: 画面を更新し、既存の入力値・エラー表示を完全にクリア
                         await _browser.ReloadPageAsync();
-                        await _browser.WaitForUrlContainsAsync("/tp/entry/", 60000);
-                        await _browser.WaitForEntryPageReadyAsync(30000);
+                        await _browser.WaitForUrlContainsAsync("/tp/entry/", 60000, _cts.Token);
+                        await _browser.WaitForEntryPageReadyAsync(30000, _cts.Token);
                         await _browser.ClearAllEntryFieldsAsync();
-                        await Task.Delay(200);
+                        await Task.Delay(200, _cts.Token);
 
                         // 全入力フィールドに値を設定（順番マッチング）
                         int filledCount = await _browser.FillEntryFieldsNormalizedAsync(tc.InputValues);
@@ -673,7 +676,7 @@ namespace AutoTestRunner.Services
                         int webFieldCount = await _browser.GetEntryFieldCountAsync();
                         Log(LogLevel.Info, string.Format("  入力完了: {0}/{1}項目",
                             filledCount, webFieldCount));
-                        await Task.Delay(500);
+                        await Task.Delay(500, _cts.Token);
 
                         // 確定（次へ）ボタンクリック前にバッチ連番を保持
                         string preBatchSeqNo = actualBatchSeqNo;
@@ -692,7 +695,7 @@ namespace AutoTestRunner.Services
                         bool advanced = false;
                         while (judgeElapsed < judgeMaxMs)
                         {
-                            await Task.Delay(500);
+                            await Task.Delay(500, _cts.Token);
                             judgeElapsed += 500;
                             // 1) バッチ連番チェック
                             var nowInfo = await _browser.GetEntryPageInfoAsync();
@@ -804,25 +807,25 @@ namespace AutoTestRunner.Services
                             if (errors.Count == 0)
                             {
                                 entryConsumed = true;
-                                await Task.Delay(500);
+                                await Task.Delay(500, _cts.Token);
                             }
                             else
                             {
                                 // 正常系だがエラーあり → クリアして同じ帳票で再試行可能に
                                 await _browser.ClearAllEntryFieldsAsync();
-                                await Task.Delay(200);
+                                await Task.Delay(200, _cts.Token);
                             }
                         }
                         else if (tc.NormalOrAbnormal != "正常系")
                         {
                             // 異常系: クリアして同じ帳票で次のケースへ
                             await _browser.ClearAllEntryFieldsAsync();
-                            await Task.Delay(200);
+                            await Task.Delay(200, _cts.Token);
                         }
                         else
                         {
                             // 正常系 + entryConsumed=true (CDリトライ成功等)
-                            await Task.Delay(500);
+                            await Task.Delay(500, _cts.Token);
                         }
                     }
                     catch (Exception ex)
@@ -867,7 +870,7 @@ namespace AutoTestRunner.Services
                             else
                             {
                                 await _browser.ReloadPageAsync();
-                                await Task.Delay(_config.DefaultWaitMs);
+                                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
                             }
                         }
                         catch { }
@@ -918,14 +921,14 @@ namespace AutoTestRunner.Services
                 await Task.Delay(_config.DefaultWaitMs * 2);
 
                 // Step 2: 団体選択ページへ遷移を確認（トップがログインの場合もある）
-                bool onLgSelect = await _browser.WaitForUrlContainsAsync("/tp/lgselect", 120000);
+                bool onLgSelect = await _browser.WaitForUrlContainsAsync("/tp/lgselect", 120000, _cts.Token);
                 if (!onLgSelect)
                 {
                     // ログインページに戻った可能性 → 再ログイン
                     string currentUrl = _browser.GetCurrentUrl();
                     Log(LogLevel.Warn, string.Format("  [リカバリ] 団体選択に遷移できません (URL: {0})。再ログインを試みます...", currentUrl));
                     await _browser.LoginAsync(_config.LoginId, _config.Password);
-                    onLgSelect = await _browser.WaitForUrlContainsAsync("/tp/lgselect", 120000);
+                    onLgSelect = await _browser.WaitForUrlContainsAsync("/tp/lgselect", 120000, _cts.Token);
                     if (!onLgSelect)
                     {
                         Log(LogLevel.Error, "  [リカバリ] 再ログイン後も団体選択に到達できません。");
@@ -933,7 +936,7 @@ namespace AutoTestRunner.Services
                     }
                 }
                 Log(LogLevel.Info, "  [リカバリ] 団体選択ページに到達");
-                await Task.Delay(_config.DefaultWaitMs);
+                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
                 // Step 3: 団体を選択 → ダッシュボード
                 string paymentDate = "";
@@ -958,14 +961,14 @@ namespace AutoTestRunner.Services
                     return false;
                 }
 
-                bool onDash = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000);
+                bool onDash = await _browser.WaitForUrlContainsAsync("/tp/dashboard/", 120000, _cts.Token);
                 if (!onDash)
                 {
                     Log(LogLevel.Error, "  [リカバリ] ダッシュボードへの遷移に失敗");
                     return false;
                 }
                 Log(LogLevel.Info, "  [リカバリ] ダッシュボードに到達");
-                await Task.Delay(_config.DefaultWaitMs);
+                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
                 // Step 4: エントリーボタンをクリック（入力仕様書で帳票種類を判定）
                 string entryButtonType = null;
@@ -982,14 +985,14 @@ namespace AutoTestRunner.Services
                     return false;
                 }
 
-                bool onEntry = await _browser.WaitForUrlContainsAsync("/tp/entry/", 120000);
+                bool onEntry = await _browser.WaitForUrlContainsAsync("/tp/entry/", 120000, _cts.Token);
                 if (!onEntry)
                 {
                     Log(LogLevel.Error, "  [リカバリ] エントリー画面への遷移に失敗");
                     return false;
                 }
 
-                await Task.Delay(_config.DefaultWaitMs);
+                await Task.Delay(_config.DefaultWaitMs, _cts.Token);
                 Log(LogLevel.Success, "  [リカバリ] エントリー画面に復帰しました");
                 return true;
             }
@@ -1101,17 +1104,17 @@ namespace AutoTestRunner.Services
 
                     // フィールドクリア → 再入力（リロード不要）
                     await _browser.ClearAllEntryFieldsAsync();
-                    await Task.Delay(200);
+                    await Task.Delay(200, _cts.Token);
 
                     // 確定済みの値で埋め、このCD項目だけ変更
                     var trial = new Dictionary<string, string>(correctValues);
                     trial[entry.ExcelKey] = digit;
 
                     await _browser.FillEntryFieldsNormalizedAsync(trial);
-                    await Task.Delay(500);
+                    await Task.Delay(500, _cts.Token);
 
                     await _browser.ClickConfirmNextAsync();
-                    await Task.Delay(_config.DefaultWaitMs);
+                    await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
                     // このCD項目固有のエラーをチェック
                     string fieldError = "";
@@ -1142,13 +1145,13 @@ namespace AutoTestRunner.Services
             // 最終確認: 修正後の値で送信を試行
             Log(LogLevel.Info, "  修正後の値でまとめて送信を試行...");
             await _browser.ClearAllEntryFieldsAsync();
-            await Task.Delay(200);
+            await Task.Delay(200, _cts.Token);
 
             await _browser.FillEntryFieldsNormalizedAsync(correctValues);
-            await Task.Delay(500);
+            await Task.Delay(500, _cts.Token);
 
             await _browser.ClickConfirmNextAsync();
-            await Task.Delay(_config.DefaultWaitMs);
+            await Task.Delay(_config.DefaultWaitMs, _cts.Token);
 
             var finalErrors = await _browser.GetValidationErrorsAsync();
             if (finalErrors.Count == 0)
@@ -1392,7 +1395,7 @@ namespace AutoTestRunner.Services
             foreach (var ft in formTypes)
             {
                 await _browser.ClickDashboardButtonAsync(ft, buttonType);
-                await Task.Delay(1000);
+                await Task.Delay(1000, _cts.Token);
                 string url = _browser.GetCurrentUrl();
                 if (url.Contains("/tp/entry/") || url.Contains("/tp/verify/"))
                 {
